@@ -8,7 +8,7 @@ from typing import Dict, List
 
 from helpers.supabase_db import get_pollable_x_accounts
 
-API_KEY = os.getenv("X_API_KEY")  # twitterapi.io key
+BLIPBIRD_SEARCH = "https://api.blipbird.com/twitter/tweet/advanced_search"
 SEARCH_URL = "https://api.twitterapi.io/twitter/tweet/advanced_search"
 
 # Hardcoded fallback (used only if no pollable accounts in DB)
@@ -24,18 +24,24 @@ def _fmt(dt: datetime) -> str:
 
 def fetch_recent_tweets_for_accounts(minutes_ago: int) -> List[Dict]:
     """
-    Fetch recent tweets from twitterapi.io for all pollable accounts from Supabase.
-    Falls back to a hardcoded list if no accounts have followers yet.
+    Fetch recent tweets for all pollable accounts from Supabase.
+    Legacy mode falls back to a hardcoded list if no accounts have followers yet.
     Returns raw tweet dicts from the API, with two extras:
       - _source_handle
       - _x_account_id (if known)
     """
-    if not API_KEY:
-        print("[x_fetch] X_API_KEY missing; skipping tweet fetch.")
+    use_blipbird = os.getenv("X_POLL_PROVIDER") == "blipbird"
+    key_name = "BLIPBIRD_API_KEY" if use_blipbird else "X_API_KEY"
+    key = os.getenv(key_name, "").strip()
+    if not key:
+        print(f"[x_fetch] {key_name} missing, skipping tweet fetch.")
         return []
 
     # Pull accounts that have at least one follower (our poll set)
     pollable = get_pollable_x_accounts()  # [{id, handle}, ...]
+    if use_blipbird and not pollable:
+        # Never use paid searches to bootstrap the built-in demo accounts.
+        return []
     if not pollable:
         # fallback to hardcoded list for bootstrap
         pollable = [{"id": None, "handle": h, "is_active": True} for h in FALLBACK_ACCOUNTS]
@@ -46,7 +52,7 @@ def fetch_recent_tweets_for_accounts(minutes_ago: int) -> List[Dict]:
     since_str = _fmt(since_time)
     until_str = _fmt(until_time)
 
-    headers = {"X-API-Key": API_KEY}
+    headers = {"X-API-Key": key}
     all_tweets: List[Dict] = []
 
     print(f"[x_fetch] fetching since {since_str} until {until_str} for {len(pollable)} accounts…")
@@ -56,25 +62,40 @@ def fetch_recent_tweets_for_accounts(minutes_ago: int) -> List[Dict]:
         query = f"from:{handle} since:{since_str} until:{until_str} include:nativeretweets"
         params = {"query": query, "queryType": "Latest"}
 
+        seen_cursors = set()
         next_cursor = None
         while True:
             if next_cursor:
                 params["cursor"] = next_cursor
             try:
-                resp = requests.get(SEARCH_URL, headers=headers, params=params, timeout=30)
+                resp = requests.get(
+                    BLIPBIRD_SEARCH if use_blipbird else SEARCH_URL,
+                    headers=headers, params=params, timeout=30, allow_redirects=False,
+                )
+                if resp.status_code in (401, 402, 403, 410, 429) or resp.is_redirect:
+                    print(f"[x_fetch] HTTP {resp.status_code}, ending this poll")
+                    return all_tweets
                 resp.raise_for_status()
                 data = resp.json()
-                tweets_page = data.get("tweets", [])
+                if data.get("status") == "error" or not isinstance(data.get("tweets"), list):
+                    print(f"[x_fetch] invalid result for @{handle}")
+                    break
+                tweets_page = data["tweets"]
                 if tweets_page:
                     for t in tweets_page:
                         t["_source_handle"] = handle
                         t["_x_account_id"] = acc.get("id")  # may be None for fallback
                     all_tweets.extend(tweets_page)
 
-                if data.get("has_next_page") and data.get("next_cursor"):
-                    next_cursor = data.get("next_cursor")
-                else:
+                if not data.get("has_next_page") or not data.get("next_cursor"):
                     break
+                if use_blipbird:
+                    print(f"[x_fetch] @{handle} has more results, reached one-page poll limit")
+                    break
+                next_cursor = data["next_cursor"]
+                if next_cursor in seen_cursors:
+                    break
+                seen_cursors.add(next_cursor)
             except requests.exceptions.RequestException as e:
                 print(f"[x_fetch] error fetching @{handle}: {e}")
                 break
